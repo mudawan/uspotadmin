@@ -1,0 +1,177 @@
+#!/usr/bin/ucode
+'use strict';
+push(REQUIRE_SEARCH_PATH, '/usr/share/portal-admin/*.uc');
+let fs = require('fs');
+let L = require('lib');
+const ACCOUNT = '/etc/portal-admin';
+const SESSION = '/tmp/portal-admin.session';
+let f = L.form(), msg = '', result = '', cookie = null, esc = L.esc;
+
+function hash(salt, pass) {
+	let t = '/tmp/.pa-' + L.random(12);
+	fs.writefile(t, salt + pass);
+	let p = fs.popen('sha256sum ' + t), h = split(p.read('all'), ' ')[0];
+	p.close();
+	fs.unlink(t);
+	return h;
+}
+function session() {
+	let s = split(trim(fs.readfile(SESSION) || ''), ' ');
+	let m = match(getenv('HTTP_COOKIE') || '', /pa=([a-z0-9]+)/);
+	return (m && length(s) == 2 && m[1] == s[0] && time() < +s[1]) ? s[0] : null;
+}
+function renew(token) {
+	fs.writefile(SESSION, token + ' ' + (time() + 900));
+	cookie = 'pa=' + token + '; HttpOnly; Secure; SameSite=Strict; Path=/cgi-bin/portal-admin';
+}
+
+let token = session();
+if (f.act == 'login') {
+	let a = split(trim(fs.readfile(ACCOUNT) || ''), ' ');
+	if (length(a) == 3 && f.user == a[0] && hash(a[1], f.pass || '') == a[2])
+		renew(token = L.random(32));
+	else {
+		sleep(3000);
+		msg = 'Wrong username or password.';
+		token = null;
+	}
+}
+else if (token && f.token == token && f.act == 'logout') {
+	fs.unlink(SESSION);
+	token = null;
+}
+else if (token) {
+	renew(token);
+}
+
+function limit(s) { return match(s || '', /^(0|[1-9][0-9]{0,2})$/) ? s : null; }
+function range(s, max) { return (match(s || '', /^[1-9][0-9]{0,2}$/) && +s <= max) ? +s : 0; }
+
+if (token && f.token == token) {
+	let u = f.name ? L.find(f.name) : null;
+	if (f.act == 'add') {
+		let made = [], skipped = [], n = 0;
+		for (let line in split(f.list || '', '\n')) {
+			let p = map(split(trim(line), ','), (x) => trim(x));
+			if (!p[0] || ++n > 200)
+				continue;
+			let pass = p[1] || L.random(8), dev = limit(p[2] || f.devices);
+			if (!L.goodname(p[0]) || !L.goodpass(pass) || dev == null || L.find(p[0])) {
+				push(skipped, p[0]);
+				continue;
+			}
+			L.add({ username: p[0], password: pass, devices: dev, active: '1', selfpw: f.selfpw ? '1' : '0' });
+			push(made, p[0] + ',' + pass + ',' + dev);
+		}
+		L.uci.commit('uspot');
+		msg = `Added ${length(made)}, skipped ${length(skipped)}.`;
+		if (length(made))
+			result += '<p>Copy these now (username, password, limit):</p><pre>' + esc(join('\n', made)) + '</pre>';
+		if (length(skipped))
+			result += '<p>Skipped (exists or invalid): ' + esc(join(', ', skipped)) + '</p>';
+	}
+	else if (f.act == 'tickets') {
+		let mult = { minutes: 60, hours: 3600, days: 86400 }[f.unit];
+		let count = range(f.count, 50), dur = range(f.dur, 999), dev = range(f.devices, 500), days = range(f.days, 365);
+		let note = trim(f.note || '');
+		if (!mult || !count || !dur || !dev || !days || !match(note, /^[A-Za-z0-9 ]{0,30}$/))
+			msg = 'Check the ticket fields.';
+		else {
+			for (let i = 0; i < count; i++) {
+				let name = 't' + L.random(5), pass = L.random(6);
+				L.add({ username: name, password: pass, duration: `${dur * mult}`, devices: `${dev}`, use_by: `${time() + days * 86400}`, note });
+				result += `<pre>School Wi-Fi\nUsername: ${name}\nPassword: ${pass}\nValid ${dur} ${f.unit} from first sign-in, ${dev} device(s)\nUse within ${days} day(s)</pre>`;
+			}
+			L.uci.commit('uspot');
+			msg = `Created ${count} ticket(s). Copy or print them now.`;
+		}
+	}
+	else if (u && f.act == 'delete') {
+		if (!f.confirm)
+			msg = 'Tick "confirm" to delete.';
+		else {
+			L.uci.delete('uspot', u['.name']);
+			L.uci.commit('uspot');
+			L.kick(u.username);
+			msg = 'Deleted ' + u.username + '.';
+		}
+	}
+	else if (u && f.act == 'disconnect') {
+		L.kick(u.username);
+		msg = 'Disconnected ' + u.username + '.';
+	}
+	else if (u && !u.duration && (f.act == 'save' || f.act == 'generate')) {
+		let dev = limit(f.devices);
+		let pass = f.act == 'generate' ? L.random(8) : (f.newpass || '');
+		if (dev == null)
+			msg = 'Device limit must be 0 to 999.';
+		else if (pass != '' && !L.goodpass(pass))
+			msg = 'Password: 8 to 32 letters or numbers.';
+		else {
+			let values = { devices: dev, active: f.active ? '1' : '0', selfpw: f.selfpw ? '1' : '0' };
+			if (pass != '')
+				values.password = pass;
+			L.set(u['.name'], values);
+			L.uci.commit('uspot');
+			if (pass != '' || !f.active)
+				L.kick(u.username);
+			msg = 'Saved ' + u.username + '.' + (f.act == 'generate' ? ' New password: ' + pass : '');
+		}
+	}
+}
+
+// remove finished tickets
+if (token) {
+	let now = time(), gone = 0;
+	for (let u in L.users()) {
+		if (u.duration && (u.first_used ? now >= +u.first_used + +u.duration : now > +u.use_by)) {
+			L.uci.delete('uspot', u['.name']);
+			gone++;
+		}
+	}
+	if (gone)
+		L.uci.commit('uspot');
+}
+
+let body = `<p class="msg">${esc(msg)}</p>${result}`;
+if (!token) {
+	body += '<form method="post"><input name="user" placeholder="Manager username" autocapitalize="off" required><input type="password" name="pass" placeholder="Password" required><button name="act" value="login">Sign in</button></form>';
+}
+else {
+	let hidden = `<input type="hidden" name="token" value="${token}">`;
+	let on = {};
+	for (let mac, c in L.clients())
+		on[c.username] = (on[c.username] || 0) + 1;
+	let box = (n, v, label) => `<label><input type="checkbox" name="${n}" ${v ? 'checked' : ''}> ${label}</label><br>`;
+	body += '<h2>Users</h2>';
+	let tickets = '';
+	for (let u in L.users()) {
+		let name = esc(u.username), count = on[u.username] || 0;
+		let head = `<form method="post">${hidden}<input type="hidden" name="name" value="${name}">`;
+		if (u.duration) {
+			let state = u.first_used ? 'ends in ' + int((+u.first_used + +u.duration - time()) / 60) + ' min' : 'unused';
+			tickets += `<details><summary><b>${name}</b> / ${esc(u.password)} - ${state}, ${count} online ${esc(u.note)}</summary>${head}${box('confirm', false, 'confirm')}<button name="act" value="delete">Cancel ticket</button></form></details>`;
+			continue;
+		}
+		body += `<details><summary><b>${name}</b> - ${count} online, limit ${+u.devices || 'none'}${u.active == '0' ? ', INACTIVE' : ''}</summary>${head}` +
+			`<label>Device limit (0 = unlimited)<input name="devices" value="${esc(u.devices || '0')}"></label>` +
+			box('active', u.active != '0', 'Active') + box('selfpw', u.selfpw == '1', 'May change own password') +
+			'<input name="newpass" placeholder="New password (blank = keep)" autocomplete="off">' +
+			'<button name="act" value="save">Save</button><button name="act" value="generate">Generate new password and save</button>' +
+			'<button name="act" value="disconnect">Disconnect devices</button>' +
+			box('confirm', false, 'confirm') + '<button name="act" value="delete">Delete user</button></form></details>';
+	}
+	body += `<h2>Add users</h2><form method="post">${hidden}<p>One per line: username,password,limit. Password and limit are optional.</p>` +
+		'<textarea name="list" rows="5"></textarea><label>Limit if not given<input name="devices" value="1"></label>' +
+		box('selfpw', false, 'May change own password') + '<button name="act" value="add">Add</button></form>';
+	body += `<h2>Tickets</h2>${tickets}<form method="post">${hidden}<label>How many<input name="count" value="1"></label><label>Valid for<input name="dur" value="1"></label>` +
+		'<select name="unit"><option>days</option><option>hours</option><option>minutes</option></select>' +
+		'<label>Devices per ticket<input name="devices" value="1"></label><label>Unused ticket expires after (days)<input name="days" value="30"></label>' +
+		'<input name="note" placeholder="Note"><button name="act" value="tickets">Create tickets</button></form>';
+	body += `<form method="post">${hidden}<button name="act" value="logout">Sign out of admin</button></form>`;
+}
+print('Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n');
+if (cookie)
+	print('Set-Cookie: ', cookie, '\r\n');
+print('\r\n');
+L.page('Wi-Fi administration', body);

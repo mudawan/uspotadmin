@@ -1,0 +1,7 @@
+Status: 200 OK
+Content-Type: text/html; charset=UTF-8
+
+{{ include(header) }}
+<h2>Signed out</h2>
+<p><a href="/hotspot">Sign in again</a></p>
+{{ include(footer) }}

@@ -1,0 +1,12 @@
+Status: 200 OK
+Content-Type: text/html; charset=UTF-8
+
+{{ include(header) }}
+<h2>You're connected</h2>
+<p>Enjoy learning!</p>
+<form action="/hotspot" method="POST">
+<input type="hidden" name="action" value="logout">
+<button>Sign out</button>
+</form>
+<p><a href="https://192.168.20.1:8443/cgi-bin/mypassword">Change my password</a></p>
+{{ include(footer) }}
